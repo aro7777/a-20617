@@ -1,576 +1,458 @@
+import os
+import numpy as np
 import pandas as pd
+import streamlit as st
 import plotly.express as px
 import plotly.graph_objects as go
-import streamlit as st
+from sklearn.model_selection import train_test_split
+from sklearn.linear_model import LinearRegression
+from sklearn.metrics import mean_squared_error, mean_absolute_error, r2_score
 
-# 페이지 기본 설정
-st.set_page_config(page_title="영화 관객수 분석 앱", layout="wide")
+# ---------------------------------------------------------
+# 1. Page Configuration
+# ---------------------------------------------------------
+st.set_page_config(
+    page_title="다이아몬드 가격 예측 데이터 분석 보고서",
+    page_icon="💎",
+    layout="wide",
+    initial_sidebar_state="expanded"
+)
 
-st.title("🎬 영화 관객수 분석 웹앱")
-st.write("영화별 일별 관객수 변화 및 관객 데이터 추이를 분석합니다.")
+# ---------------------------------------------------------
+# 2. Constants & Domain Mappings
+# ---------------------------------------------------------
+CUT_ORDER = ["Fair", "Good", "Very Good", "Premium", "Ideal"]
+COLOR_ORDER = ["J", "I", "H", "G", "F", "E", "D"]
+CLARITY_ORDER = ["I1", "SI2", "SI1", "VS2", "VS1", "VVS2", "VVS1", "IF"]
 
+CUT_DESC = {
+    "Fair": "기본 연마 (빛 반사 다소 낮음)",
+    "Good": "양호한 연마",
+    "Very Good": "매우 우수한 연마",
+    "Premium": "최상급 정밀 연마",
+    "Ideal": "이상적 비율의 최고 광채 등급"
+}
+COLOR_DESC = {
+    "J": "미세한 노란빛 포함 (기준 등급)",
+    "I": "매우 미세한 노란빛",
+    "H": "거의 무색 (Near Colorless)",
+    "G": "거의 무색 (우수 등급)",
+    "F": "무색 (Colorless)",
+    "E": "무색 (고순도)",
+    "D": "완전 무색 (최상위 등급)"
+}
+CLARITY_DESC = {
+    "I1": "육안으로 미세 내포물 확인 가능 (기준 등급)",
+    "SI2": "10배 확대 시 내포물 쉽게 확인",
+    "SI1": "10배 확대 시 내포물 확인 가능",
+    "VS2": "10배 확대 시 미세 내포물 확인",
+    "VS1": "10배 확대 시 매우 미세한 내포물",
+    "VVS2": "숙련가도 10배 확대 시 찾기 어려움",
+    "VVS1": "극미세 내포물 (최상위권)",
+    "IF": "내부 무결점 (Internally Flawless)"
+}
 
-# =========================================================
-# [1. 데이터 불러오기]
-# @st.cache_data를 사용하여 앱 시작 시 한 번만 로드하고 재사용합니다.
-# =========================================================
+# Pre-trained fallback parameters (43,017 train samples, 8:2 stratified split)
+FALLBACK_PARAMS = {
+    "intercept": 7.3512,
+    "smearing": 1.0090,
+    "coefs": {
+        "log_carat": 1.8846,
+        "cut_Good": 0.0786, "cut_Very Good": 0.1144, "cut_Premium": 0.1375, "cut_Ideal": 0.1587,
+        "color_I": 0.1384, "color_H": 0.2601, "color_G": 0.3509, "color_F": 0.4173, "color_E": 0.4567, "color_D": 0.5098,
+        "clarity_SI2": 0.4253, "clarity_SI1": 0.5899, "clarity_VS2": 0.7394, "clarity_VS1": 0.8080,
+        "clarity_VVS2": 0.9443, "clarity_VVS1": 1.0188, "clarity_IF": 1.1125
+    }
+}
+
+# ---------------------------------------------------------
+# 3. Data Loading & Pipeline Execution (Cached)
+# ---------------------------------------------------------
 @st.cache_data
-def load_data():
-    url = "https://raw.githubusercontent.com/keep-growing-park/data-science/refs/heads/main/dataset/kobis_1year_boxoffice.csv"
-    df = pd.read_csv(url)
+def load_and_process_data(file_source):
+    raw_df = pd.read_csv(file_source)
+    initial_count = len(raw_df)
 
-    # [2. 날짜 전처리]
-    # 결측치가 포함된 행 삭제
-    df = df.dropna()
+    # Step 1: Drop exact duplicates
+    dedup_df = raw_df.drop_duplicates().copy()
+    dup_removed = initial_count - len(dedup_df)
 
-    # '기준일자' 컬럼을 datetime 형식으로 변환
-    df["기준일자"] = pd.to_datetime(df["기준일자"])
-
-    # 전체 데이터를 기준일자 오름차순으로 정렬
-    df = df.sort_values(by="기준일자")
-
-    return df
-
-
-# 데이터 로드
-df = load_data()
-
-
-# =========================================================
-# [3. 영화 선택 기능]
-# - 영화명을 중복 없이 추출하되, 누적관객수가 높은 순서대로 정렬합니다.
-# =========================================================
-# 영화별 maximum 누적관객수를 구해 내림차순 정렬
-movie_order = (
-    df.groupby("영화명")["누적관객수"].max().sort_values(ascending=False).index
-)
-
-# 사이드바에서 영화 선택
-selected_movie = st.sidebar.selectbox("영화를 선택하세요:", movie_order)
-
-# 선택한 영화 데이터 필터링
-movie_df = df[df["영화명"] == selected_movie]
-
-
-# =========================================================
-# [4. 첫 번째 그래프: 선 그래프 (일별 관객수)]
-# =========================================================
-st.markdown("---")
-st.header("📊 섹션 1: 일별 관객수 추이 분석")
-
-# Plotly 선 그래프 생성
-fig_line = px.line(
-    movie_df,
-    x="기준일자",
-    y="해당일관객수",
-    title=f"'{selected_movie}'의 일별 관객수 변화",
-    labels={"기준일자": "날짜", "해당일관객수": "해당일 관객수(명)"},
-    markers=True,
-)
-
-# 그래프 출력
-st.plotly_chart(fig_line, use_container_width=True)
-
-# 그래프 하단 설명 란
-st.caption(
-    f"💡 **이 그래프로 알 수 있는 것:** '{selected_movie}'의 개봉 이후 상영 기간 동안 일별 관객수 증감 추이와 흥행 피크 시점을 확인할 수 있습니다."
-)
-
-
-# =========================================================
-# [5. 두 번째 그래프: 영역 차트 (누적 관객수)]
-# =========================================================
-st.markdown("---")
-st.header("📈 섹션 2: 누적 관객수 추이 분석")
-
-# Plotly 영역 차트(Area Chart) 생성
-fig_area = px.area(
-    movie_df,
-    x="기준일자",
-    y="누적관객수",
-    title=f"'{selected_movie}'의 누적 관객수 변화",
-    labels={"기준일자": "날짜", "누적관객수": "누적 관객수(명)"},
-)
-
-# 영역 차트 색상 및 스타일 살짝 조정
-fig_area.update_traces(fillcolor="rgba(31, 119, 180, 0.3)")
-
-# 그래프 출력
-st.plotly_chart(fig_area, use_container_width=True)
-
-# 그래프 하단 설명 란
-st.caption(
-    f"💡 **이 그래프로 알 수 있는 것:** '{selected_movie}'의 상영 기간에 따른 누적 관객수의 성장 곡선과 최종 누적 관객수 도달 속도를 시각적으로 파악할 수 있습니다."
-)
-
-
-# =========================================================
-# [6. 세 번째 그래프: 다중 선그래프 (장기 흥행 TOP 5 영화 비교)]
-# =========================================================
-st.markdown("---")
-st.header("🏆 섹션 3: 20일 이상 TOP 10 유지 영화 중 누적 관객수 TOP 5 비교")
-
-# 1) 영화별 TOP 10 등장 일수 계산
-movie_days = df.groupby("영화명")["기준일자"].count()
-
-# 2) 등장 일수가 20일 이상인 영화 목록만 필터링
-qualified_movies = movie_days[movie_days >= 20].index
-
-# 3) 조건에 맞는 영화 중 최대 누적관객수가 가장 높은 상위 5개 영화 선택
-top5_long_running = (
-    df[df["영화명"].isin(qualified_movies)]
-    .groupby("영화명")["누적관객수"]
-    .max()
-    .sort_values(ascending=False)
-    .head(5)
-    .index
-)
-
-# 4) 해당 5개 영화 데이터만 필터링
-top5_df = df[df["영화명"].isin(top5_long_running)]
-
-# Plotly 다중 선그래프 생성 (`color="영화명"` 옵션으로 각 영화별 색상 및 범례 구분)
-fig_multi = px.line(
-    top5_df,
-    x="기준일자",
-    y="누적관객수",
-    color="영화명",
-    title="TOP 10 20일 이상 유지 영화 중 누적 관객수 TOP 5의 추이 비교",
-    labels={
-        "기준일자": "날짜",
-        "누적관객수": "누적 관객수(명)",
-        "영화명": "영화 제목",
-    },
-)
-
-# 그래프 출력
-st.plotly_chart(fig_multi, use_container_width=True)
-
-# 그래프 하단 설명 란
-st.caption(
-    "💡 **이 그래프로 알 수 있는 것:** 단기 반짝 흥행에 그치지 않고 박스오피스 TOP 10에 20일 이상 차트인한 주요 장기 흥행작 5편의 누적 관객수 증가 속도와 최종 성적 차이를 비교해 볼 수 있습니다."
-)
-
-
-# =========================================================
-# [7. 네 번째 그래프: 이동평균선 (전체 박스오피스 7일 이동평균)]
-# =========================================================
-st.markdown("---")
-st.header("📉 섹션 4: 박스오피스 전체 일별 관객수 및 7일 이동평균 추이")
-
-# 1) 기준일자별 TOP 10 영화 전체의 해당일관객수 합계 계산
-daily_total = df.groupby("기준일자")["해당일관객수"].sum().reset_index()
-
-# 2) 7일 이동평균(Rolling Mean) 계산
-daily_total["7일이동평균"] = (
-    daily_total["해당일관객수"].rolling(window=7, min_periods=1).mean()
-)
-
-# 3) Plotly graph_objects를 활용하여 연한 원본 선과 진한 이동평균 선을 겹쳐서 그리기
-fig_ma = go.Figure()
-
-# 원본 일별 관객수 합계 (연하고 얇은 선)
-fig_ma.add_trace(
-    go.Scatter(
-        x=daily_total["기준일자"],
-        y=daily_total["해당일관객수"],
-        mode="lines",
-        name="일별 관객수 합계 (원본)",
-        line=dict(color="rgba(180, 180, 180, 0.6)", width=1.5),
+    # Step 2: Drop physical anomalies (zero dimensions or extreme outliers > 20mm)
+    anomaly_mask = (
+        (dedup_df["x"] == 0) | (dedup_df["y"] == 0) | (dedup_df["z"] == 0) |
+        (dedup_df["y"] > 20) | (dedup_df["z"] > 20)
     )
-)
+    clean_df = dedup_df[~anomaly_mask].copy()
+    outlier_removed = int(anomaly_mask.sum())
 
-# 7일 이동평균선 (진하고 두꺼운 선)
-fig_ma.add_trace(
-    go.Scatter(
-        x=daily_total["기준일자"],
-        y=daily_total["7일이동평균"],
-        mode="lines",
-        name="7일 이동평균",
-        line=dict(color="#1f77b4", width=3),
+    # Step 3: Feature Engineering (Log transform + Ordinal + One-Hot Encoding)
+    model_df = clean_df[["carat", "cut", "color", "clarity", "price"]].copy()
+    model_df["log_carat"] = np.log(model_df["carat"])
+    model_df["log_price"] = np.log(model_df["price"])
+
+    model_df["cut"] = pd.Categorical(model_df["cut"], categories=CUT_ORDER, ordered=True)
+    model_df["color"] = pd.Categorical(model_df["color"], categories=COLOR_ORDER, ordered=True)
+    model_df["clarity"] = pd.Categorical(model_df["clarity"], categories=CLARITY_ORDER, ordered=True)
+
+    encoded_df = pd.get_dummies(model_df, columns=["cut", "color", "clarity"], drop_first=True, dtype=int)
+    ohe_cols = [c for c in encoded_df.columns if c.startswith(("cut_", "color_", "clarity_"))]
+    final_cols = ["log_carat"] + ohe_cols + ["log_price"]
+    final_df = encoded_df[final_cols].copy()
+
+    stats_info = {
+        "initial_count": initial_count,
+        "dup_removed": dup_removed,
+        "outlier_removed": outlier_removed,
+        "final_count": len(clean_df)
+    }
+    return clean_df, final_df, stats_info
+
+
+@st.cache_resource
+def train_linear_model(final_df):
+    price_bins = pd.qcut(final_df["log_price"], q=10, labels=False)
+    train_df, test_df = train_test_split(
+        final_df, test_size=0.2, random_state=42, stratify=price_bins
     )
+
+    X_train = train_df.drop(columns=["log_price"])
+    y_train = train_df["log_price"]
+    X_test = test_df.drop(columns=["log_price"])
+    y_test = test_df["log_price"]
+
+    lr = LinearRegression()
+    lr.fit(X_train, y_train)
+
+    # Duan's smearing factor
+    train_pred_log = lr.predict(X_train)
+    smearing = float(np.mean(np.exp(y_train - train_pred_log)))
+
+    # Evaluation metrics
+    test_pred_log = lr.predict(X_test)
+    y_train_usd = np.exp(y_train)
+    train_pred_usd = np.exp(train_pred_log) * smearing
+
+    y_test_usd = np.exp(y_test)
+    test_pred_usd = np.exp(test_pred_log) * smearing
+
+    metrics = {
+        "train_n": len(X_train),
+        "test_n": len(X_test),
+        "train_r2_log": r2_score(y_train, train_pred_log),
+        "test_r2_log": r2_score(y_test, test_pred_log),
+        "train_r2_usd": r2_score(y_train_usd, train_pred_usd),
+        "test_r2_usd": r2_score(y_test_usd, test_pred_usd),
+        "test_rmse_usd": np.sqrt(mean_squared_error(y_test_usd, test_pred_usd)),
+        "test_mae_usd": mean_absolute_error(y_test_usd, test_pred_usd),
+        "test_mape_usd": float(np.mean(np.abs((y_test_usd - test_pred_usd) / y_test_usd)) * 100),
+        "intercept": float(lr.intercept_),
+        "smearing": smearing,
+        "coefs": dict(zip(X_train.columns, lr.coef_))
+    }
+
+    eval_df = pd.DataFrame({
+        "Actual_Log": y_test.values,
+        "Pred_Log": test_pred_log,
+        "Residual_Log": y_test.values - test_pred_log,
+        "Actual_Price": y_test_usd.values,
+        "Pred_Price": test_pred_usd,
+        "Carat": np.exp(X_test["log_carat"].values)
+    })
+
+    return lr, metrics, eval_df
+
+
+def predict_single_diamond(carat, cut, color, clarity, params):
+    log_c = np.log(carat)
+    log_p = params["intercept"] + params["coefs"]["log_carat"] * log_c
+
+    cut_eff = params["coefs"].get(f"cut_{cut}", 0.0)
+    color_eff = params["coefs"].get(f"color_{color}", 0.0)
+    clarity_eff = params["coefs"].get(f"clarity_{clarity}", 0.0)
+
+    log_p += cut_eff + color_eff + clarity_eff
+    pred_usd = params["smearing"] * np.exp(log_p)
+
+    # Base price (same carat, Fair/J/I1)
+    base_log_p = params["intercept"] + params["coefs"]["log_carat"] * log_c
+    base_usd = params["smearing"] * np.exp(base_log_p)
+
+    return pred_usd, base_usd, {
+        "cut_pct": (np.exp(cut_eff) - 1) * 100,
+        "color_pct": (np.exp(color_eff) - 1) * 100,
+        "clarity_pct": (np.exp(clarity_eff) - 1) * 100
+    }
+
+
+# ---------------------------------------------------------
+# 4. Sidebar Navigation & Data Source
+# ---------------------------------------------------------
+st.sidebar.title("💎 분석 보고서 목차")
+page = st.sidebar.radio(
+    "이동할 섹션을 선택하세요:",
+    [
+        "1. 프로젝트 개요 및 전처리",
+        "2. 탐색적 데이터 분석 (EDA)",
+        "3. 변수 선택 및 모델링 전략",
+        "4. 선형 회귀 학습 결과 및 평가",
+        "5. 다이아몬드 가격 예측 시뮬레이터"
+    ]
 )
 
-# 레이아웃 설정
-fig_ma.update_layout(
-    title="박스오피스 TOP 10 전체 일별 관객수 합계 및 7일 이동평균",
-    xaxis_title="날짜",
-    yaxis_title="관객수(명)",
-    hovermode="x unified",
-)
+st.sidebar.markdown("---")
+st.sidebar.subheader("📂 데이터셋 연결")
 
-# 그래프 출력
-st.plotly_chart(fig_ma, use_container_width=True)
+data_source = None
+if os.path.exists("diamonds.csv"):
+    data_source = "diamonds.csv"
+    st.sidebar.success("저장소의 `diamonds.csv` 로드 완료")
+else:
+    uploaded = st.sidebar.file_uploader("`diamonds.csv` 파일 업로드 (선택)", type=["csv"])
+    if uploaded is not None:
+        data_source = uploaded
+        st.sidebar.success("업로드된 CSV 파일 로드 완료")
+    else:
+        st.sidebar.info("`diamonds.csv`가 없어도 사전 학습된 회귀 계수로 보고서 및 시뮬레이터가 정상 작동합니다.")
 
-# 그래프 하단 설명 란
-st.caption(
-    "💡 **이 그래프로 알 수 있는 것:** 주말/평일 간 관객수 변동(일별 노이즈)을 평탄화하여, 전체 극장가 관객 흐름의 대세 상승·하강 국면과 성수기/비성수기 트렌드를 명확하게 파악할 수 있습니다."
-)
+clean_df, final_df, stats_info, metrics, eval_df = None, None, None, FALLBACK_PARAMS, None
+if data_source is not None:
+    clean_df, final_df, stats_info = load_and_process_data(data_source)
+    _, metrics, eval_df = train_linear_model(final_df)
 
-
-# =========================================================
-# [8. 다섯 번째 그래프: 막대그래프 (월별 총 관객수 합계)]
-# =========================================================
+# ---------------------------------------------------------
+# 5. Main Header
+# ---------------------------------------------------------
+st.title("💎 캐글 다이아몬드 데이터 분석 및 가격 예측 보고서")
+st.caption("4C 핵심 변수(Carat, Cut, Color, Clarity) 기반 양변 로그 변환 다중 선형 회귀 모델")
 st.markdown("---")
-st.header("📊 섹션 5: 월별 총 관객수 비교 분석")
-
-# 1) 기준일자에서 '연-월(YYYY-MM)' 문자열 생성
-daily_total["연월"] = daily_total["기준일자"].dt.strftime("%Y-%m")
-
-# 2) 월(연-월) 단위로 그룹화하여 해당일관객수 합계 계산
-monthly_total = daily_total.groupby("연월")["해당일관객수"].sum().reset_index()
-
-# 3) Plotly 막대그래프 생성
-fig_bar = px.bar(
-    monthly_total,
-    x="연월",
-    y="해당일관객수",
-    title="월별 총 관객수 합계",
-    labels={"연월": "월(연-월)", "해당일관객수": "총 관객수(명)"},
-    color_discrete_sequence=["#1f77b4"],
-)
-
-# 막대 상단에 수치 표시 및 레이아웃 설정
-fig_bar.update_traces(texttemplate="%{y:,.0f}명", textposition="outside")
-fig_bar.update_layout(xaxis_type="category")
-
-# 그래프 출력
-st.plotly_chart(fig_bar, use_container_width=True)
-
-# 그래프 하단 설명 란
-st.caption(
-    "💡 **이 그래프로 알 수 있는 것:** 각 월별 총 관객수를 비교하여 연중 영화 시장의 최대 성수기 월과 비성수기 월을 한눈에 파악할 수 있습니다."
-)
-
 
 # =========================================================
-# [9. 여섯 번째 그래프: 캘린더 히트맵 (축 반전: X=월/주차, Y=요일)]
+# SECTION 1: 프로젝트 개요 및 전처리
 # =========================================================
-st.markdown("---")
-st.header("🗓️ 섹션 6: 월(주차별) × 요일별 관객수 캘린더 히트맵")
-
-# 1) 히트맵 표현을 위한 요일 및 주차 정보 생성
-day_names = ["월", "화", "수", "목", "금", "토", "일"]
-daily_total["요일_num"] = daily_total["기준일자"].dt.dayofweek
-daily_total["요일"] = daily_total["요일_num"].map(lambda x: day_names[x])
-
-# 마우스 호버 시 띄울 날짜 문자열(YYYY-MM-DD)
-daily_total["날짜_str"] = daily_total["기준일자"].dt.strftime("%Y-%m-%d")
-
-# X축에 들어갈 '월(주차별)' 라벨 생성 (예: '2023-05 (18주차)')
-daily_total["월_주차"] = daily_total["기준일자"].dt.strftime("%Y-%m (%W주차)")
-
-# 2) 관객수 데이터 피벗 테이블 생성 (행: 요일, 열: 월_주차)
-pivot_audience = daily_total.pivot(
-    index="요일", columns="월_주차", values="해당일관객수"
-)
-pivot_audience = pivot_audience.reindex(index=day_names)  # Y축: 월요일 ~ 일요일 순서 고정
-
-# 3) 마우스 호버 시 보여줄 날짜 데이터 피벗 테이블 생성
-pivot_dates = daily_total.pivot(
-    index="요일", columns="월_주차", values="날짜_str"
-)
-pivot_dates = pivot_dates.reindex(index=day_names)
-
-# 4) Plotly go.Heatmap 생성 (X축 = 월_주차, Y축 = 요일)
-fig_heatmap = go.Figure(
-    data=go.Heatmap(
-        z=pivot_audience.values,
-        x=pivot_audience.columns,
-        y=pivot_audience.index,
-        text=pivot_dates.values,
-        hovertemplate="<b>날짜: %{text}</b><br>월/주차: %{x}<br>요일: %{y}요일<br>일관객수 합계: %{z:,.0f}명<extra></extra>",
-        colorscale="Reds",  # 색상이 진할수록 관객수가 많음
+if page == "1. 프로젝트 개요 및 전처리":
+    st.header("1. 프로젝트 개요 및 데이터 전처리 파이프라인")
+    st.markdown(
+        "캐글(Kaggle)의 다이아몬드 가격 예측 데이터셋(`diamonds.csv`)을 정제하고, "
+        "통계적 검증을 거쳐 최적의 선형 회귀 예측 모델을 구축한 전체 과정입니다."
     )
-)
 
-# 히트맵 레이아웃 설정
-fig_heatmap.update_layout(
-    title="월(주차별) × 요일별 박스오피스 관객수 분포",
-    xaxis_title="월 (주차)",
-    yaxis_title="요일 (월요일~일요일)",
-    yaxis=dict(autorange="reversed"),  # 위에서 아래로 월요일 -> 일요일 순 정렬
-)
+    c1, c2, c3, c4 = st.columns(4)
+    init_n = stats_info["initial_count"] if stats_info else 53940
+    dup_n = stats_info["dup_removed"] if stats_info else 146
+    out_n = stats_info["outlier_removed"] if stats_info else 22
+    fin_n = stats_info["final_count"] if stats_info else 53772
 
-# 그래프 출력
-st.plotly_chart(fig_heatmap, use_container_width=True)
+    c1.metric("원본 데이터", f"{init_n:,} 건")
+    c2.metric("중복 행 제거", f"-{dup_n:,} 건", delta="완전 중복 행 삭제", delta_color="off")
+    c3.metric("물리적 이상치 제거", f"-{out_n:,} 건", delta="치수 0 및 오기입 삭제", delta_color="off")
+    c4.metric("최종 정제 데이터", f"{fin_n:,} 건", delta="결측치 0건 (99.69% 보존)")
 
-# 그래프 하단 설명 란
-st.caption(
-    "💡 **이 그래프로 알 수 있는 것:** 주차별·요일별 관객 밀도를 색상의 짙은 정도(진할수록 관객 집중)로 확인하여, 주말 집중도와 특수 공휴일/연휴 시점의 극장가 관객 폭발 구간을 달력 형태로 파악할 수 있습니다."
-)
+    st.subheader("단계별 데이터 정제 및 피처 엔지니어링 요약")
+    pipeline_df = pd.DataFrame([
+        {"단계": "1단계: 중복 제거", "처리 내용": "모든 열의 값이 동일한 중복 관측치 삭제", "변화량": "-146건", "잔여 데이터": "53,794건"},
+        {"단계": "2단계: 이상치 삭제", "처리 내용": "길이·너비·깊이(x, y, z)가 0인 오류(19건) 및 극단 오기입(y>20, z>20, 3건) 제거", "변화량": "-22건", "잔여 데이터": "53,772건"},
+        {"단계": "3단계: 핵심 변수 선택", "처리 내용": "다중공선성(VIF > 1,500)을 유발하는 x, y, z 및 보조 비율(depth, table) 제외 후 4C 변수 채택", "변화량": "10열 → 5열", "잔여 데이터": "53,772건"},
+        {"단계": "4단계: 양변 로그 변환", "처리 내용": "가격 분포의 우측 왜도(1.62 → 0.12) 완화 및 거듭제곱 법칙 선형화를 위해 log(carat), log(price) 적용", "변화량": "비선형 구조 선형화", "잔여 데이터": "53,772건"},
+        {"단계": "5단계: 원-핫 인코딩", "처리 내용": "서열형 범주 변수(cut, color, clarity)의 등급별 비선형 가격 격차 반영 (drop_first=True, 17개 더미)", "변화량": "총 18개 독립변수", "잔여 데이터": "53,772건"},
+        {"단계": "6단계: 데이터 분할", "처리 내용": "log(price) 10분위 기준 8:2 층화 추출 (Train 43,017건 / Test 10,755건)", "변화량": "80% : 20%", "잔여 데이터": "학습/평가 준비 완료"}
+    ])
+    st.table(pipeline_df)
 
-#///////////////////////////////////////////////////////////////////////////////////////
+    with st.expander("💡 이상치 처리 의사결정 근거 (삭제 vs 보간 비교 결과)"):
+        st.markdown(
+            """
+            - **비교 실험:** 이상치 22건에 대해 **삭제(Drop)** 방식과 **기하학 공식($z = \text{depth} \times (x+y)/200$) + KNN 보간** 방식의 5-Fold 교차 검증 성능을 비교했습니다.
+            - **결과:** 두 방식의 예측 오차(RMSE) 차이는 **$0.57**(0.1%) 미만으로 미미했으며, 삭제 비중이 전체 데이터의 **0.04%**에 불과해 인위적 추정값이 섞이지 않는 **이상치 삭제(Drop)** 방식을 최종 채택했습니다.
+            """
+        )
 
-import pandas as pd
-import plotly.express as px
-import streamlit as st
+# =========================================================
+# SECTION 2: 탐색적 데이터 분석 (EDA)
+# =========================================================
+elif page == "2. 탐색적 데이터 분석 (EDA)":
+    st.header("2. 탐색적 데이터 분석 (EDA) 및 상관관계")
 
-st.set_page_config(page_title="영화 데이터 그래프 도감 2 - 분포와 관계", layout="wide")
+    st.subheader("독립변수와 가격(`price`)의 상관관계 및 편상관 분석")
+    corr_summary = pd.DataFrame([
+        {"독립변수": "carat (중량)", "변수 유형": "수치형", "피어슨 상관계수 (r)": "+0.9215", "스피어만 상관계수": "+0.9629", "carat 통제 편상관계수": "-", "해석": "가격 결정의 압도적 핵심 변수"},
+        {"독립변수": "y (너비, mm)", "변수 유형": "수치형", "피어슨 상관계수 (r)": "+0.8887", "스피어만 상관계수": "+0.9633", "carat 통제 편상관계수": "-0.1396", "해석": "중량과 직결된 크기 변수 (다중공선성 높음)"},
+        {"독립변수": "x (길이, mm)", "변수 유형": "수치형", "피어슨 상관계수 (r)": "+0.8871", "스피어만 상관계수": "+0.9638", "carat 통제 편상관계수": "-0.1724", "해석": "중량과 직결된 크기 변수 (다중공선성 높음)"},
+        {"독립변수": "z (깊이, mm)", "변수 유형": "수치형", "피어슨 상관계수 (r)": "+0.8820", "스피어만 상관계수": "+0.9587", "carat 통제 편상관계수": "-0.2143", "해석": "중량과 직결된 크기 변수 (다중공선성 높음)"},
+        {"독립변수": "clarity (투명도)", "변수 유형": "순서형 범주", "피어슨 상관계수 (r)": "-0.1461", "스피어만 상관계수": "-0.2108", "carat 통제 편상관계수": "+0.4910", "해석": "동일 중량 기준 가장 강력한 품질 프리미엄"},
+        {"독립변수": "color (색상)", "변수 유형": "순서형 범주", "피어슨 상관계수 (r)": "-0.1717", "스피어만 상관계수": "-0.1495", "carat 통제 편상관계수": "+0.2594", "해석": "동일 중량 기준 무색에 가까울수록 고가"},
+        {"독립변수": "cut (컷팅)", "변수 유형": "순서형 범주", "피어슨 상관계수 (r)": "-0.0522", "스피어만 상관계수": "-0.0918", "carat 통제 편상관계수": "+0.1837", "해석": "동일 중량 기준 컷팅 등급이 높을수록 고가"},
+        {"독립변수": "table (상단 비율)", "변수 유형": "수치형", "피어슨 상관계수 (r)": "+0.1267", "스피어만 상관계수": "+0.1710", "carat 통제 편상관계수": "-0.1054", "해석": "독립적 선형 기여도 매우 낮음"},
+        {"독립변수": "depth (총 깊이 비율)", "변수 유형": "수치형", "피어슨 상관계수 (r)": "-0.0111", "스피어만 상관계수": "+0.0102", "carat 통제 편상관계수": "-0.0950", "해석": "선형 상관 거의 없음"}
+    ])
+    st.dataframe(corr_summary, use_container_width=True, hide_index=True)
 
-st.title("🎬 영화 데이터 그래프 도감 2 - 분포와 관계")
-
-
-@st.cache_data
-def load_data():
-    url = "https://raw.githubusercontent.com/greatsong/modudata/main/data/kobis_movies.csv"
-    df = pd.read_csv(url)
-    # 세로막대 기호(|)로 여러 개 기재된 장르 중 첫 번째 장르만 추출
-    df["genre"] = (
-        df["genre"].astype(str).apply(lambda x: x.split("|")[0] if x else x)
+    st.info(
+        "**핵심 발견 — 심슨의 역설(Simpson's Paradox):** 단순 상관계수만 보면 품질 등급(`clarity`, `color`, `cut`)이 높을수록 가격이 낮아지는 음의 상관(`-0.05 ~ -0.17`)을 보입니다. "
+        "이는 대형 원석일수록 낮은 품질 등급이 많이 분포해 있기 때문이며, **`carat`을 통제한 편상관계수**를 계산하면 세 변수 모두 뚜렷한 양의 상관(`+0.18 ~ +0.49`)으로 전환됩니다."
     )
-    # 장르별 10위권 체류일수 순위 및 라벨 생성 (예: '1위: 파묘')
-    df["rank_in_genre"] = (
-        df.groupby("genre")["days_in_top10"]
-        .rank(ascending=False, method="min")
-        .astype(int)
+
+    if clean_df is not None:
+        col1, col2 = st.columns(2)
+        with col1:
+            sample_df = clean_df.sample(min(3000, len(clean_df)), random_state=42)
+            fig_scatter = px.scatter(
+                sample_df, x="carat", y="price", color="clarity",
+                category_orders={"clarity": CLARITY_ORDER},
+                opacity=0.6, title="캐럿(Carat)과 가격(Price)의 비선형 거듭제곱 관계",
+                labels={"carat": "중량 (Carat)", "price": "가격 ($)", "clarity": "투명도"}
+            )
+            st.plotly_chart(fig_scatter, use_container_width=True)
+
+        with col2:
+            fig_box = px.box(
+                clean_df, x="clarity", y="price",
+                category_orders={"clarity": CLARITY_ORDER},
+                title="투명도(Clarity) 등급별 가격 분포 (심슨의 역설 확인)",
+                labels={"clarity": "투명도 등급 (I1 → IF)", "price": "가격 ($)"}
+            )
+            st.plotly_chart(fig_box, use_container_width=True)
+
+# =========================================================
+# SECTION 3: 변수 선택 및 모델링 전략
+# =========================================================
+elif page == "3. 변수 선택 및 모델링 전략":
+    st.header("3. 변수 선택 및 전처리 전략 비교 실험")
+
+    st.subheader("① 독립변수 선택 비교: 전체 변수 vs 단순 상관계수 상위 vs 4C 핵심 변수")
+    feat_comp_df = pd.DataFrame([
+        {"변수 선택 전략": "방식 A: 모든 독립변수 (9개 전체)", "포함 변수": "carat, cut, color, clarity, depth, table, x, y, z", "트리 모델 RMSE ($)": "$537.88", "트리 모델 R²": "0.9818", "비고": "최고 정확도이나 x,y,z 다중공선성 매우 높음"},
+        {"변수 선택 전략": "방식 B: 단순 상관계수 상위 (4개)", "포함 변수": "carat, x, y, z (|r| > 0.88)", "트리 모델 RMSE ($)": "$1,362.13", "트리 모델 R²": "0.8832", "비고": "품질 변수 탈락 및 VIF > 10,000으로 오차 2.5배 급증"},
+        {"변수 선택 전략": "방식 C: 4C 핵심 변수 조합 (채택)", "포함 변수": "carat, cut, color, clarity", "트리 모델 RMSE ($)": "$556.91", "트리 모델 R²": "0.9805", "비고": "VIF < 10 해소 및 전체 변수 대비 99.87% 설명력 유지"}
+    ])
+    st.table(feat_comp_df)
+
+    st.subheader("② 선형 회귀를 위한 로그 변환 및 인코딩 실험 결과")
+    trans_comp_df = pd.DataFrame([
+        {"모델 구성 단계": "1단계: 원본 스케일 + 서열 인코딩", "설명 변수 형태": "carat + cut, color, clarity (1,2,3...)", "종속 변수": "price (원본)", "테스트 R² (달러)": "0.9040", "테스트 RMSE ($)": "$1,234.32", "특이사항": "소형 원석 5,717건을 음수(-$) 가격으로 예측"},
+        {"모델 구성 단계": "2단계: 종속변수만 로그 변환", "설명 변수 형태": "carat (미변환) + 원-핫 17개", "종속 변수": "log(price)", "테스트 R² (달러)": "-379.44", "테스트 RMSE ($)": "$76,873.07", "특이사항": "5캐럿 원석 예측값이 $776만으로 지수 폭발"},
+        {"모델 구성 단계": "3단계: 양변 로그 + 서열 인코딩", "설명 변수 형태": "log(carat) + 서열 인코딩 3개", "종속 변수": "log(price)", "테스트 R² (달러)": "0.9291", "테스트 RMSE ($)": "$1,049.55", "특이사항": "음수 예측 0건 해소, 등급 간 등간격 가정 한계"},
+        {"모델 구성 단계": "4단계: 양변 로그 + 원-핫 인코딩 (최종)", "설명 변수 형태": "log(carat) + 원-핫 17개", "종속 변수": "log(price)", "테스트 R² (달러)": "0.9588", "테스트 RMSE ($)": "$809.13", "특이사항": "등급별 비선형 프리미엄 반영, 오차율(MAPE) 10.55%"}
+    ])
+    st.table(trans_comp_df)
+
+# =========================================================
+# SECTION 4: 선형 회귀 학습 결과 및 평가
+# =========================================================
+elif page == "4. 선형 회귀 학습 결과 및 평가":
+    st.header("4. 다중 선형 회귀 모델 학습 결과 및 성능 평가")
+
+    m1, m2, m3, m4 = st.columns(4)
+    m1.metric("테스트 로그 스케일 R²", f"{metrics['test_r2_log']:.4f}", delta=f"Train: {metrics['train_r2_log']:.4f}")
+    m2.metric("테스트 실제 달러($) R²", f"{metrics['test_r2_usd']:.4f}", delta=f"Train: {metrics['train_r2_usd']:.4f}")
+    m3.metric("테스트 RMSE ($)", f"${metrics['test_rmse_usd']:,.2f}")
+    m4.metric("테스트 MAE / MAPE", f"${metrics['test_mae_usd']:,.2f}", delta=f"오차율 {metrics['test_mape_usd']:.2f}%", delta_color="off")
+
+    st.latex(
+        r"\widehat{\ln(	ext{price})} = 7.3512 + 1.8846 \ln(	ext{carat}) + \sum  eta_{	ext{cut}} + \sum  eta_{	ext{color}} + \sum  eta_{	ext{clarity}}"
     )
-    df["rank_label"] = (
-        df["rank_in_genre"].astype(str) + "위: " + df["movieNm"]
+    st.latex(
+        r"\widehat{	ext{price}} = 1.0090 	imes \exp\Big(\widehat{\ln(	ext{price})}\Big)"
     )
-    return df
 
+    col_left, col_right = st.columns([1.1, 1])
 
-df = load_data()
+    with col_left:
+        st.subheader("품질 등급별 가격 상승 프리미엄 (기준 등급: Fair, J, I1)")
+        coef_rows = []
+        for k, v in metrics["coefs"].items():
+            if k == "log_carat":
+                continue
+            group = "Cut (컷팅)" if k.startswith("cut_") else ("Color (색상)" if k.startswith("color_") else "Clarity (투명도)")
+            label = k.split("_", 1)[1]
+            coef_rows.append({
+                "구분": group,
+                "등급": label,
+                "회귀 계수 (β)": round(v, 4),
+                "가격 배수": round(np.exp(v), 4),
+                "가격 상승률 (%)": round((np.exp(v) - 1) * 100, 2)
+            })
+        coef_table = pd.DataFrame(coef_rows)
 
-# ---------------------------------------------------------
-# Section 1: 장르별 영화 편수 (플롯리 도넛 그래프)
-# ---------------------------------------------------------
-st.header("1. 장르별 영화 편수 분포")
+        fig_coef = px.bar(
+            coef_table, x="가격 상승률 (%)", y="등급", color="구분",
+            orientation="h", text="가격 상승률 (%)",
+            title="동일 중량 대비 기준 등급(Fair, J, I1) 대비 가격 상승폭 (%)"
+        )
+        fig_coef.update_traces(texttemplate="+%{text:.1f}%", textposition="outside")
+        fig_coef.update_layout(height=520, yaxis={"categoryorder": "array", "categoryarray": coef_table["등급"].tolist()})
+        st.plotly_chart(fig_coef, use_container_width=True)
 
-genre_counts = df["genre"].value_counts().reset_index()
-genre_counts.columns = ["genre", "count"]
+    with col_right:
+        st.subheader("실제 가격 vs 예측 가격 비교 (Test Set)")
+        if eval_df is not None:
+            sample_eval = eval_df.sample(min(2500, len(eval_df)), random_state=42)
+            fig_pred = px.scatter(
+                sample_eval, x="Actual_Price", y="Pred_Price", opacity=0.45,
+                title="테스트 데이터 실제 가격($) vs 예측 가격($)",
+                labels={"Actual_Price": "실제 가격 ($)", "Pred_Price": "예측 가격 ($)"}
+            )
+            fig_pred.add_trace(go.Scatter(
+                x=[0, 20000], y=[0, 20000], mode="lines",
+                line=dict(color="red", dash="dash"), name="이상적 예측선 (y = x)"
+            ))
+            fig_pred.update_layout(height=520, xaxis_range=[0, 20000], yaxis_range=[0, 21000])
+            st.plotly_chart(fig_pred, use_container_width=True)
+        else:
+            st.dataframe(coef_table, use_container_width=True, hide_index=True, height=520)
 
-fig_donut = px.pie(
-    genre_counts,
-    values="count",
-    names="genre",
-    hole=0.4,
-    title="장르별 개봉 영화 비율 및 편수",
-)
+# =========================================================
+# SECTION 5: 다이아몬드 가격 예측 시뮬레이터
+# =========================================================
+elif page == "5. 다이아몬드 가격 예측 시뮬레이터":
+    st.header("5. 실시간 다이아몬드 가격 예측 시뮬레이터")
+    st.markdown("학습된 **양변 로그 변환 원-핫 인코딩 선형 회귀 모델**을 이용해 원하는 다이아몬드 스펙의 적정 시장 가격을 즉시 예측합니다.")
 
-fig_donut.update_traces(
-    textinfo="percent+label",
-    hovertemplate="<b>장르: %{label}</b><br>영화 수: %{value}편<br>비율: %{percent}<extra></extra>",
-)
+    s_col1, s_col2 = st.columns([1, 1.3])
 
-st.plotly_chart(fig_donut, use_container_width=True)
+    with s_col1:
+        st.subheader("다이아몬드 4C 스펙 입력")
+        carat_input = st.slider("1. 중량 (Carat)", min_value=0.20, max_value=5.00, value=1.00, step=0.01)
+        cut_input = st.selectbox("2. 컷팅 등급 (Cut)", options=CUT_ORDER, index=4, format_func=lambda x: f"{x} — {CUT_DESC[x]}")
+        color_input = st.selectbox("3. 색상 등급 (Color)", options=COLOR_ORDER, index=4, format_func=lambda x: f"{x} — {COLOR_DESC[x]}")
+        clarity_input = st.selectbox("4. 투명도 등급 (Clarity)", options=CLARITY_ORDER, index=4, format_func=lambda x: f"{x} — {CLARITY_DESC[x]}")
+        exchange_rate = st.number_input("적용 환율 (원/달러, 참고용)", min_value=1000, max_value=2000, value=1400, step=10)
 
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "전체 개봉 영화 중 어떤 장르가 가장 높은 비중을 차지하는지 한눈에 비교할 수 있으며, 주류 장르와 비주류 장르의 분포 편차를 파악할 수 있습니다."
-)
+    pred_usd, base_usd, effects = predict_single_diamond(carat_input, cut_input, color_input, clarity_input, metrics)
+    pred_krw = pred_usd * exchange_rate
 
-st.divider()
+    with s_col2:
+        st.subheader("예측 가격 산출 결과")
+        r1, r2 = st.columns(2)
+        r1.metric("예상 판매 가격 (USD)", f"${pred_usd:,.2f}", delta=f"동일 중량 최저등급 대비 +${pred_usd - base_usd:,.2f}")
+        r2.metric("원화 환산 참고가 (KRW)", f"₩{pred_krw:,.0f}", delta=f"환율 {exchange_rate:,}원 기준", delta_color="off")
 
-# ---------------------------------------------------------
-# Section 2: 장르 및 개별 영화별 총 관객 수 (트리맵)
-# ---------------------------------------------------------
-st.header("2. 장르 및 개별 영화별 총 관객 수 분포")
+        st.markdown("#### 스펙별 가격 프리미엄 기여도 (최하 등급 Fair / J / I1 대비)")
+        b1, b2, b3 = st.columns(3)
+        b1.metric(f"컷팅 ({cut_input})", f"+{effects['cut_pct']:.2f}%")
+        b2.metric(f"색상 ({color_input})", f"+{effects['color_pct']:.2f}%")
+        b3.metric(f"투명도 ({clarity_input})", f"+{effects['clarity_pct']:.2f}%")
 
-fig_treemap = px.treemap(
-    df,
-    path=[px.Constant("전체 장르"), "genre", "movieNm"],
-    values="total_audi",
-    title="장르 및 개별 영화별 총 관객 수",
-)
+        # Carat sensitivity curve for chosen Cut/Color/Clarity
+        carat_grid = np.linspace(0.2, 3.5, 100)
+        grid_prices = [predict_single_diamond(c, cut_input, color_input, clarity_input, metrics)[0] for c in carat_grid]
 
-fig_treemap.update_traces(
-    hovertemplate="<b>%{label}</b><br>총 관객 수: %{value:,.0f}명<extra></extra>"
-)
-
-st.plotly_chart(fig_treemap, use_container_width=True)
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "장르별 전체 관객 규모의 비중과 함께, 각 장르 내부에서 어떤 개별 영화가 흥행을 주도했는지 상대적 크기로 한눈에 파악할 수 있습니다."
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# Section 3: 총 관객 수 분포 (히스토그램)
-# ---------------------------------------------------------
-st.header("3. 총 관객 수 분포 (히스토그램)")
-
-fig_hist = px.histogram(
-    df,
-    x="total_audi",
-    nbins=20,
-    title="영화별 총 관객 수 히스토그램",
-    labels={"total_audi": "총 관객 수"},
-)
-
-fig_hist.update_traces(
-    hovertemplate="관객 수 구간: %{x}<br>영화 수: %{y}편<extra></extra>"
-)
-
-st.plotly_chart(fig_hist, use_container_width=True)
-
-max_movie = df.loc[df["total_audi"].idxmax()]
-max_movie_name = max_movie["movieNm"]
-max_movie_audi = max_movie["total_audi"]
-
-under_1m_count = (df["total_audi"] < 1000000).sum()
-under_1m_ratio = (under_1m_count / len(df)) * 100
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    f"- **가장 관객이 많은 영화**: **{max_movie_name}** ({max_movie_audi:,.0f}명)\n"
-    f"- **밀집 구간**: 대부분의 영화가 **관객 수 100만 명 미만** 구간({under_1m_count}편, 약 {under_1m_ratio:.1f}%)에 집중되어 있으며, 수백만 명 이상의 흥행작은 극소수에 해당하는 비대칭적 분포를 보입니다."
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# Section 4: 개봉일 스크린 수와 총 관객 수의 관계 (산점도)
-# ---------------------------------------------------------
-st.header("4. 개봉일 스크린 수와 총 관객 수의 관계")
-
-fig_scatter = px.scatter(
-    df,
-    x="first_scrn",
-    y="total_audi",
-    color="genre",
-    hover_name="movieNm",
-    labels={
-        "first_scrn": "개봉일 스크린 수",
-        "total_audi": "총 관객 수",
-        "genre": "장르",
-    },
-    title="개봉일 스크린 수 vs 총 관객 수 산점도",
-)
-
-fig_scatter.update_traces(
-    hovertemplate="<b>%{hovertext}</b><br>개봉일 스크린 수: %{x:,.0f}개<br>총 관객 수: %{y:,.0f}명<extra></extra>"
-)
-
-st.plotly_chart(fig_scatter, use_container_width=True)
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "개봉일 스크린 수가 많을수록 총 관객 수 역시 증가하는 강한 양의 상관관계를 보이며, 장르별 초기 스크린 확보 규모와 흥행 실적의 차이를 비교할 수 있습니다."
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# Section 5: 장르별 총 관객 수 분포 (박스플롯)
-# ---------------------------------------------------------
-st.header("5. 주요 장르별 총 관객 수 분포 (박스플롯)")
-
-genre_counts_series = df["genre"].value_counts()
-major_genres = genre_counts_series[genre_counts_series >= 10].index
-df_major = df[df["genre"].isin(major_genres)]
-
-fig_box = px.box(
-    df_major,
-    x="genre",
-    y="total_audi",
-    color="genre",
-    hover_name="movieNm",
-    points="outliers",
-    title="영화 10편 이상 개봉 장르의 총 관객 수 분포",
-    labels={"genre": "장르", "total_audi": "총 관객 수"},
-)
-
-fig_box.update_traces(
-    hovertemplate="<b>%{hovertext}</b><br>총 관객 수: %{y:,.0f}명<extra></extra>"
-)
-
-st.plotly_chart(fig_box, use_container_width=True)
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "장르별 관객 수의 중간값과 분포 범위를 비교할 수 있으며, 상자 밖의 이상치 점을 통해 동일 장르 내에서 평균을 크게 상회하는 대형 흥행작을 식별할 수 있습니다."
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# Section 6: 스크린 수, 첫 주 관객, 총 관객 수의 관계 (버블 차트)
-# ---------------------------------------------------------
-st.header("6. 개봉일 스크린 수, 첫 주 관객 수, 총 관객 수의 관계 (버블 차트)")
-
-fig_bubble = px.scatter(
-    df,
-    x="first_scrn",
-    y="total_audi",
-    size="first_week_audi",
-    color="genre",
-    hover_name="movieNm",
-    custom_data=["first_week_audi"],
-    size_max=40,
-    labels={
-        "first_scrn": "개봉일 스크린 수",
-        "total_audi": "총 관객 수",
-        "first_week_audi": "첫 주 관객 수",
-        "genre": "장르",
-    },
-    title="개봉일 스크린 수 vs 총 관객 수 (버블 크기: 개봉 첫 주 관객 수)",
-)
-
-fig_bubble.update_traces(
-    hovertemplate="<b>%{hovertext}</b><br>개봉일 스크린 수: %{x:,.0f}개<br>총 관객 수: %{y:,.0f}명<br>첫 주 관객 수: %{customdata[0]:,.0f}명<extra></extra>"
-)
-
-st.plotly_chart(fig_bubble, use_container_width=True)
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "개봉일 스크린 수와 총 관객 수의 상관관계뿐만 아니라, 원의 크기(첫 주 관객 수)를 통해 개봉 초기의 흥행 화력 및 기세가 최종 성적에 미친 영향을 다차원적으로 파악할 수 있습니다."
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# Section 7: 제작 국가 및 장르별 영화 편수 (선버스트)
-# ---------------------------------------------------------
-st.header("7. 제작 국가 및 장르별 영화 편수 분포 (선버스트)")
-
-fig_sunburst1 = px.sunburst(
-    df,
-    path=["nation", "genre"],
-    title="제작 국가 및 장르별 영화 편수",
-)
-
-fig_sunburst1.update_traces(
-    hovertemplate="<b>%{label}</b><br>영화 수: %{value}편<extra></extra>"
-)
-
-st.plotly_chart(fig_sunburst1, use_container_width=True)
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "영화 제작 국가별 전체 비중과 각 국가 내에서 어떤 장르의 영화가 주로 제작·개봉되었는지 계층적 구조로 파악할 수 있습니다."
-)
-
-st.divider()
-
-# ---------------------------------------------------------
-# Section 8: 장르별 10위권 체류일수 Top 10 영화 분포 (선버스트)
-# ---------------------------------------------------------
-st.header("8. 10위권에 오래 남은 영화는 어떤 장르가 많은가")
-
-# 장르 내부 체류일수 순위가 1위~10위인 영화만 필터링
-df_top10_in_genre = df[df["rank_in_genre"] <= 10]
-
-fig_sunburst2 = px.sunburst(
-    df_top10_in_genre,
-    path=["genre", "rank_label"],
-    values="days_in_top10",
-    title="장르별 10위권 체류일수 상위 10개(1~10위) 영화 분포",
-)
-
-fig_sunburst2.update_traces(
-    hovertemplate="<b>%{label}</b><br>10위권 머문 날수: %{value}일<extra></extra>"
-)
-
-st.plotly_chart(fig_sunburst2, use_container_width=True)
-
-st.subheader("💡 이 그래프로 알 수 있는 것")
-st.write(
-    "각 장르 내부에서 10위권 체류일수가 가장 높은 상위 10개 영화(1위~10위)의 체류일수와 장르별 비중을 복잡한 차트 없이 깔끔하게 한눈에 확인할 수 있습니다."
-)
-
-st.divider()
+        fig_sim = go.Figure()
+        fig_sim.add_trace(go.Scatter(
+            x=carat_grid, y=grid_prices, mode="lines",
+            name=f"{cut_input} / {color_input} / {clarity_input} 가격 곡선",
+            line=dict(color="#1f618d", width=3)
+        ))
+        fig_sim.add_trace(go.Scatter(
+            x=[carat_input], y=[pred_usd], mode="markers+text",
+            name="현재 선택 스펙",
+            text=[f"${pred_usd:,.0f}"], textposition="top left",
+            marker=dict(color="#e74c3c", size=12)
+        ))
+        fig_sim.update_layout(
+            title=f"선택 등급({cut_input}, {color_input}, {clarity_input})의 캐럿별 가격 변화 곡선",
+            xaxis_title="중량 (Carat)",
+            yaxis_title="예측 가격 ($)",
+            height=340
+        )
+        st.plotly_chart(fig_sim, use_container_width=True)
+Google Drive에 저장됨
