@@ -455,3 +455,10 @@ elif page == "5. 다이아몬드 가격 예측 시뮬레이터":
             height=340
         )
         st.plotly_chart(fig_sim, use_container_width=True)
+
+with open('main.py', 'w', encoding='utf-8') as f:
+    f.write(main_py_fixed.strip() + '\n')
+
+import py_compile
+py_compile.compile('main.py', doraise=True)
+print("Updated and verified main.py!")
