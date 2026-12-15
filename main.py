@@ -455,4 +455,3 @@ elif page == "5. 다이아몬드 가격 예측 시뮬레이터":
             height=340
         )
         st.plotly_chart(fig_sim, use_container_width=True)
-Google Drive에 저장됨
